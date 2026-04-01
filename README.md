@@ -15,7 +15,7 @@ tags:
   - ai-agent
 ---
 
-# 🤖 DevOps AI Simulator (v6.0.0-PROD)
+# 🤖 DevOps AI Simulator (v6.2.0-PROD)
 
 A production-grade, **OpenEnv-compliant** reinforcement learning environment and interactive platform for building, evaluating, and visualizing AI agents specialized in **SRE (Site Reliability Engineering)** and **Auto-Healing**.
 

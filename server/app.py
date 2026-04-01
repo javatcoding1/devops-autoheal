@@ -1,8 +1,8 @@
 """
-DevOps Incident Response – Unified API & UI Gateway (v6.1-PROD)
+DevOps Incident Response – Unified API & UI Gateway (v6.2-PROD)
 =============================================================
 Unified Gateway serving both FastAPI (API) and Streamlit (UI) on Port 8000.
-v6.1: Added main() and __name__ == "__main__" for OpenEnv validation.
+v6.2: Refactored with Middleware Proxy for maximum API compatibility.
 """
 from __future__ import annotations
 import os
@@ -12,10 +12,12 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 import uvicorn
+import websockets
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+from starlette.middleware.base import BaseHTTPMiddleware
 
 from openenv.core.env_server import create_fastapi_app
 from env.environment import DevOpsEnv, VALID_ACTIONS
@@ -42,13 +44,56 @@ def safe_to_dict(obj: Any) -> Dict[str, Any]:
     except: return {}
 
 # ---------------------------------------------------------------------------
-# Create Core FastAPI App
+# Proxy Middleware
 # ---------------------------------------------------------------------------
 
+class StreamlitProxyMiddleware(BaseHTTPMiddleware):
+    def __init__(self, app, proxy_host: str):
+        super().__init__(app)
+        self.proxy_host = proxy_host
+        self.client = httpx.AsyncClient(base_url=proxy_host)
+
+    async def dispatch(self, request: Request, call_next):
+        path = request.url.path
+        
+        # 1. Skip proxy for standard OpenEnv API & Documentation routes
+        api_prefixes = (
+            "/reset", "/step", "/health", "/tasks", 
+            "/auto-run", "/chat", "/generate",
+            "/docs", "/openapi.json", "/redoc"
+        )
+        if path == "/" or any(path.startswith(p) for p in api_prefixes):
+            return await call_next(request)
+
+        # 2. Proxy everything else to Streamlit (8501)
+        query = request.url.query
+        url = f"{path}?{query}" if query else path
+        
+        try:
+            req = self.client.build_request(
+                method=request.method,
+                url=url,
+                headers=request.headers.raw,
+                content=await request.body()
+            )
+            res = await self.client.send(req, stream=True)
+            return StreamingResponse(
+                res.aiter_raw(),
+                status_code=res.status_code,
+                headers=res.headers
+            )
+        except Exception as e:
+            return HTMLResponse(content=f"UI Proxy Error: {str(e)}", status_code=502)
+
+# ---------------------------------------------------------------------------
+# Setup App
+# ---------------------------------------------------------------------------
+
+# Use create_fastapi_app for core routes (/reset, /step, /health, /tasks)
 app = create_fastapi_app(lambda: env_instance, DevOpsAction, DevOpsObservation)
 
-app.title = "DevOps Incident Response Engine (v6.1-PROD)"
-app.version = "6.1.0"
+# Add our custom UI Proxy Middleware
+app.add_middleware(StreamlitProxyMiddleware, proxy_host=STREAMLIT_HOST)
 
 app.add_middleware(
     CORSMiddleware,
@@ -58,11 +103,14 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.title = "DevOps Incident Response Engine (v6.2-PROD)"
+app.version = "6.2.0"
+
 # Context tracking for chat endpoint
 _actions_history: List[str] = []
 
 # ---------------------------------------------------------------------------
-# Request / Response Schemas
+# Custom Schemas
 # ---------------------------------------------------------------------------
 
 class GenerateRequest(BaseModel):
@@ -78,20 +126,8 @@ class ChatResponse(BaseModel):
     reasoning: str
     suggested_action: str
 
-class GenerateResponse(BaseModel):
-    task_id: str
-    description: str
-    difficulty: str
-    root_causes: List[str]
-
 class AutoRunRequest(BaseModel):
     task_id: Optional[str] = None
-
-class ResetRequest(BaseModel):
-    task_id: Optional[str] = None
-
-class StepRequest(BaseModel):
-    action: str
 
 class AutoRunStepResult(BaseModel):
     step: int
@@ -112,47 +148,30 @@ class AutoRunResponse(BaseModel):
     total_steps: int
     total_reward: float
 
-class HealthResponse(BaseModel):
-    status: str = "ok"
-    environment: str = "DevOps Incident Response Environment"
-    version: str = "6.1.0"
-
 # ---------------------------------------------------------------------------
-# API Endpoints (Direct)
+# Overridden/Modified Core API (To clear history)
 # ---------------------------------------------------------------------------
 
-@app.get("/health", response_model=HealthResponse, tags=["API"])
-async def health():
-    return HealthResponse()
-
-@app.get("/tasks", response_model=List[Dict[str, str]], tags=["API"])
-async def list_tasks():
-    return get_tasks_detailed()
-
-@app.post("/reset", tags=["API"])
-async def reset(body: ResetRequest = ResetRequest(), debug: bool = False):
-    observation = env_instance.reset(task_id=body.task_id)
+@app.post("/reset", tags=["API"], override=True)
+async def reset_with_history(body: Optional[Dict] = None):
+    # This ensures we clear history when the automated test (or user) resets
+    task_id = (body or {}).get("task_id")
+    observation = env_instance.reset(task_id=task_id)
     _actions_history.clear()
-    return {
-        "observation": safe_to_dict(observation),
-        "reward": 0.0,
-        "done": False,
-        "info": getattr(observation, "info", {})
-    }
+    return safe_to_dict(observation)
 
-@app.post("/step", tags=["API"])
-async def step(body: StepRequest):
-    action_str = body.action
+@app.post("/step", tags=["API"], override=True)
+async def step_with_history(body: Dict):
+    action_str = body.get("action")
     observation = env_instance.step(DevOpsAction(action_str=action_str))
     _actions_history.append(action_str)
-    return {
-        "observation": safe_to_dict(observation),
-        "reward": float(getattr(observation, "reward", 0.0)),
-        "done": getattr(observation, "done", False),
-        "info": getattr(observation, "info", {})
-    }
+    return safe_to_dict(observation)
 
-@app.post("/auto-run", response_model=AutoRunResponse, tags=["API"])
+# ---------------------------------------------------------------------------
+# Custom Operations
+# ---------------------------------------------------------------------------
+
+@app.post("/auto-run", response_model=AutoRunResponse, tags=["AI Ops"])
 async def auto_run(body: AutoRunRequest):
     from inference import get_action_with_reasoning
     obs = env_instance.reset(task_id=body.task_id)
@@ -186,70 +205,25 @@ async def auto_run(body: AutoRunRequest):
             
     return AutoRunResponse(steps=steps_history, final_status="Task Completed" if total_reward > 0.8 else "Task Failed", total_steps=len(steps_history), total_reward=total_reward)
 
-@app.post("/chat", response_model=ChatResponse, tags=["API"])
+@app.post("/chat", response_model=ChatResponse, tags=["AI Ops"])
 async def chat(body: ChatRequest):
     from inference import chat_diagnose
     current_obs_dict = safe_to_dict(env_instance._sys_state)
     result = chat_diagnose(current_obs_dict, _actions_history, body.message)
     return ChatResponse(diagnosis=result.get("diagnosis", ""), reasoning=result.get("reasoning", ""), suggested_action=result.get("suggested_action", ""))
 
-@app.post("/generate", response_model=GenerateResponse, tags=["API"])
-async def generate_task(body: GenerateRequest):
-    task_id = body.task_id or f"task_{int(time.time())}"
-    new_task = register_dynamic_task(task_id=task_id, difficulty=body.difficulty, seed=body.seed)
-    return GenerateResponse(task_id=task_id, description=new_task["description"], difficulty=body.difficulty, root_causes=new_task["root_causes"])
-
-# ---------------------------------------------------------------------------
-# UI Proxy Endpoints (Port 8501 -> Port 8000)
-# ---------------------------------------------------------------------------
-
-# Root redirect to UI
 @app.get("/")
 async def root_redirect():
     return RedirectResponse(url="/web")
 
-client = httpx.AsyncClient(base_url=STREAMLIT_HOST)
-
-async def _proxy_handler(request: Request):
-    path = request.url.path
-    query = request.url.query
-    url = f"{path}?{query}" if query else path
-    
-    # We don't want to proxy our own API routes
-    if path.startswith(("/reset", "/step", "/health", "/tasks", "/auto-run", "/chat", "/generate", "/docs", "/openapi.json")):
-        return None
-
-    try:
-        req = client.build_request(
-            method=request.method,
-            url=url,
-            headers=request.headers.raw,
-            content=await request.body()
-        )
-        res = await client.send(req, stream=True)
-        return StreamingResponse(
-            res.aiter_raw(),
-            status_code=res.status_code,
-            headers=res.headers
-        )
-    except Exception as e:
-        return HTMLResponse(content=f"UI Proxy Error: {str(e)}", status_code=502)
-
-@app.api_route("/web{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
-async def proxy_web(request: Request): return await _proxy_handler(request)
-
-@app.api_route("/_stcore{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
-async def proxy_stcore(request: Request): return await _proxy_handler(request)
-
-@app.api_route("/static{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
-async def proxy_static(request: Request): return await _proxy_handler(request)
+# ---------------------------------------------------------------------------
+# WebSocket Gateway
+# ---------------------------------------------------------------------------
 
 @app.websocket("/_stcore/stream")
 async def proxy_ws(websocket: WebSocket):
-    import websockets
     await websocket.accept()
     ws_url = f"ws://localhost:8501/_stcore/stream"
-    
     try:
         async with websockets.connect(ws_url) as target_ws:
             async def forward_to_ui():
@@ -258,14 +232,12 @@ async def proxy_ws(websocket: WebSocket):
                         data = await websocket.receive_bytes()
                         await target_ws.send(data)
                 except: pass
-
             async def forward_to_client():
                 try:
                     while True:
                         data = await target_ws.recv()
                         await websocket.send_bytes(data)
                 except: pass
-
             await asyncio.gather(forward_to_ui(), forward_to_client())
     except Exception as e:
         print(f"WS Proxy Error: {e}")
@@ -277,9 +249,7 @@ async def proxy_ws(websocket: WebSocket):
 # ---------------------------------------------------------------------------
 
 def main():
-    """Entry point for openenv multi-mode deployment."""
     port = int(os.getenv("PORT", 8000))
-    # Note: Use module-level string for reload compatibility
     uvicorn.run("my_env.server.app:app", host="0.0.0.0", port=port, reload=False)
 
 if __name__ == "__main__":
