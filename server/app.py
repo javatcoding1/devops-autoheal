@@ -1,8 +1,8 @@
 """
-DevOps Incident Response – Unified API & UI Gateway (v6.0)
-=========================================================
-restructured to serve both FastAPI (API) and Streamlit (UI) on Port 8000.
-v6.0: Implemented robust reverse proxy for Streamlit + WebSockets.
+DevOps Incident Response – Unified API & UI Gateway (v6.1-PROD)
+=============================================================
+Unified Gateway serving both FastAPI (API) and Streamlit (UI) on Port 8000.
+v6.1: Added main() and __name__ == "__main__" for OpenEnv validation.
 """
 from __future__ import annotations
 import os
@@ -11,6 +11,7 @@ import asyncio
 from typing import Any, Dict, List, Optional
 
 import httpx
+import uvicorn
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -46,8 +47,8 @@ def safe_to_dict(obj: Any) -> Dict[str, Any]:
 
 app = create_fastapi_app(lambda: env_instance, DevOpsAction, DevOpsObservation)
 
-app.title = "DevOps Incident Response Engine (v6.0-PROD)"
-app.version = "6.0.0"
+app.title = "DevOps Incident Response Engine (v6.1-PROD)"
+app.version = "6.1.0"
 
 app.add_middleware(
     CORSMiddleware,
@@ -114,7 +115,7 @@ class AutoRunResponse(BaseModel):
 class HealthResponse(BaseModel):
     status: str = "ok"
     environment: str = "DevOps Incident Response Environment"
-    version: str = "6.0.0"
+    version: str = "6.1.0"
 
 # ---------------------------------------------------------------------------
 # API Endpoints (Direct)
@@ -270,3 +271,16 @@ async def proxy_ws(websocket: WebSocket):
         print(f"WS Proxy Error: {e}")
     finally:
         await websocket.close()
+
+# ---------------------------------------------------------------------------
+# Entry Point
+# ---------------------------------------------------------------------------
+
+def main():
+    """Entry point for openenv multi-mode deployment."""
+    port = int(os.getenv("PORT", 8000))
+    # Note: Use module-level string for reload compatibility
+    uvicorn.run("my_env.server.app:app", host="0.0.0.0", port=port, reload=False)
+
+if __name__ == "__main__":
+    main()
